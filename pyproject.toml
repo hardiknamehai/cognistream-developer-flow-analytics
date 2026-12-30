@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=75.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cognistream"
+version = "1.0.0"
+description = "Developer Flow-State & Cognitive Load Analytics platform using Airflow, ClickHouse, Polars, FastAPI, and React."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "polars==1.21.0",
+    "pydantic==2.10.6",
+    "pydantic-settings==2.7.1",
+    "clickhouse-connect==0.8.15",
+    "fastapi==0.115.8",
+    "uvicorn[standard]==0.34.0",
+    "python-dotenv==1.0.1",
+    "tzdata==2025.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.4",
+    "httpx==0.28.1",
+    "ruff==0.9.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: tests requiring a running ClickHouse instance",
+    "airflow: tests verifying Airflow DAG import when Airflow is installed",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]

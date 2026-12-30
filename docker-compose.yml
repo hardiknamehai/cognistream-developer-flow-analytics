@@ -1,0 +1,223 @@
+name: cognistream
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: airflow/Dockerfile
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow_local_dev}@postgres/${POSTGRES_DB:-airflow}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    PYTHONPATH: /opt/airflow/src
+    CLICKHOUSE_HOST: clickhouse
+    CLICKHOUSE_PORT: "8123"
+    CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-cognistream}
+    CLICKHOUSE_USER: ${CLICKHOUSE_USER:-cognistream_user}
+    CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change_me_local_dev}
+    COGNISTREAM_SEED: ${COGNISTREAM_SEED:-42}
+    COGNISTREAM_START_DATE: ${COGNISTREAM_START_DATE:-2026-12-01}
+    COGNISTREAM_NUM_DAYS: ${COGNISTREAM_NUM_DAYS:-14}
+    COGNISTREAM_DATA_DIR: /opt/airflow/data
+    FLOW_IDLE_GAP_MINUTES: ${FLOW_IDLE_GAP_MINUTES:-5}
+    FLOW_MIN_BLOCK_MINUTES: ${FLOW_MIN_BLOCK_MINUTES:-90}
+    INTERRUPTION_BURST_WINDOW_MINUTES: ${INTERRUPTION_BURST_WINDOW_MINUTES:-5}
+    RECOVERY_MAX_LOOKAHEAD_MINUTES: ${RECOVERY_MAX_LOOKAHEAD_MINUTES:-120}
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./src:/opt/airflow/src:ro
+    - ./clickhouse:/opt/airflow/clickhouse:ro
+    - airflow_logs:/opt/airflow/logs
+    - cognistream_data:/opt/airflow/data
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    postgres:
+      condition: service_healthy
+    clickhouse:
+      condition: service_healthy
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.12-alpine
+    container_name: cognistream-clickhouse
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DATABASE:-cognistream}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-cognistream_user}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change_me_local_dev}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_PORT:-8123}:8123"
+      - "127.0.0.1:${CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8123/ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: cognistream-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-airflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-airflow}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-airflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  demo-init:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    container_name: cognistream-demo-init
+    environment:
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-cognistream}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-cognistream_user}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change_me_local_dev}
+      COGNISTREAM_SEED: ${COGNISTREAM_SEED:-42}
+      COGNISTREAM_START_DATE: ${COGNISTREAM_START_DATE:-2026-12-01}
+      COGNISTREAM_NUM_DAYS: ${COGNISTREAM_NUM_DAYS:-14}
+      COGNISTREAM_DATA_DIR: /app/data
+      FLOW_IDLE_GAP_MINUTES: ${FLOW_IDLE_GAP_MINUTES:-5}
+      FLOW_MIN_BLOCK_MINUTES: ${FLOW_MIN_BLOCK_MINUTES:-90}
+      INTERRUPTION_BURST_WINDOW_MINUTES: ${INTERRUPTION_BURST_WINDOW_MINUTES:-5}
+      RECOVERY_MAX_LOOKAHEAD_MINUTES: ${RECOVERY_MAX_LOOKAHEAD_MINUTES:-120}
+    command: ["python", "scripts/run_demo_pipeline.py"]
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    restart: "no"
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: cognistream-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/logs /opt/airflow/data &&
+        airflow db migrate &&
+        airflow users create \
+          --username "$${_AIRFLOW_WWW_USER_USERNAME:-airflow}" \
+          --password "$${_AIRFLOW_WWW_USER_PASSWORD:-airflow}" \
+          --firstname CogniStream \
+          --lastname Admin \
+          --role Admin \
+          --email admin@cognistream.local || true
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_WWW_USER_PASSWORD:-airflow}
+    user: "0:0"
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: cognistream-airflow-webserver
+    command: webserver
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: cognistream-airflow-scheduler
+    command: scheduler
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    container_name: cognistream-api
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-cognistream}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-cognistream_user}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change_me_local_dev}
+      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000
+      FLOW_IDLE_GAP_MINUTES: ${FLOW_IDLE_GAP_MINUTES:-5}
+      FLOW_MIN_BLOCK_MINUTES: ${FLOW_MIN_BLOCK_MINUTES:-90}
+      INTERRUPTION_BURST_WINDOW_MINUTES: ${INTERRUPTION_BURST_WINDOW_MINUTES:-5}
+      RECOVERY_MAX_LOOKAHEAD_MINUTES: ${RECOVERY_MAX_LOOKAHEAD_MINUTES:-120}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      demo-init:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+    container_name: cognistream-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5173:8080"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  clickhouse_data:
+  postgres_data:
+  airflow_logs:
+  cognistream_data:
